@@ -404,13 +404,83 @@ fn native_download(job: &Job, dir: &std::path::Path, cancel: &AtomicBool, progre
         (m.clone(), "mp4")
     };
     let path = dir.join(format!("{} [{}].{ext}", sanitize(&info.title), job.video.id));
-    let mut f = std::fs::File::create(&path)?;
-    crate::api::http::download_to(&fmt.url, &mut f, |done, total| {
-        let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
-        progress(p, &format!("{:.1} MB", done as f64 / 1e6));
-        !cancel.load(Ordering::SeqCst)
+    write_via_part(&path, |f| {
+        crate::api::http::download_to(&fmt.url, f, |done, total| {
+            let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
+            progress(p, &format!("{:.1} MB", done as f64 / 1e6));
+            !cancel.load(Ordering::SeqCst)
+        })
     })?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Writes `dest` through `<dest>.part` and renames it into place only when `write`
+/// succeeds. A failed or cancelled download then never leaves a truncated file
+/// under the final name, and never replaces a complete copy already there.
+fn write_via_part(dest: &std::path::Path, write: impl FnOnce(&mut std::fs::File) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let mut part_name = dest.file_name().ok_or_else(|| anyhow::anyhow!("no file name in {}", dest.display()))?.to_os_string();
+    part_name.push(".part");
+    let part = dest.with_file_name(part_name);
+    let res = (|| -> anyhow::Result<()> {
+        // closed before the rename: Windows can't rename a file that is still open
+        let mut f = std::fs::File::create(&part)?;
+        write(&mut f)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&part, dest)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
+#[cfg(test)]
+mod part_file_tests {
+    use super::write_via_part;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("st-part-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[::core::prelude::v1::test]
+    fn finished_download_lands_under_the_final_name() {
+        let dir = temp_dir("ok");
+        let dest = dir.join("Video [abc].mp4");
+        write_via_part(&dest, |f| Ok(std::io::Write::write_all(f, b"complete")?)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
+        assert!(!dir.join("Video [abc].mp4.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_download_keeps_the_earlier_copy_and_leaves_no_partial_file() {
+        let dir = temp_dir("fail");
+        let dest = dir.join("Video [abc].mp4");
+        std::fs::write(&dest, b"earlier complete copy").unwrap();
+        let err = write_via_part(&dest, |f| {
+            std::io::Write::write_all(f, b"half")?;
+            Err(anyhow::anyhow!("cancelled"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"earlier complete copy");
+        assert!(!dir.join("Video [abc].mp4.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_first_download_leaves_nothing_behind() {
+        let dir = temp_dir("fresh");
+        let dest = dir.join("Video [abc].m4a");
+        assert!(write_via_part(&dest, |_| Err(anyhow::anyhow!("HTTP 403"))).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 pub fn cancel(id: u64, cx: &mut App) {
