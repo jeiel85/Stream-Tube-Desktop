@@ -414,12 +414,16 @@ fn native_download(job: &Job, dir: &std::path::Path, cancel: &AtomicBool, progre
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Writes `dest` through `<dest>.part` and renames it into place only when `write`
-/// succeeds. A failed or cancelled download then never leaves a truncated file
-/// under the final name, and never replaces a complete copy already there.
+/// Writes `dest` through a job-specific `<dest>.<pid>-<n>.part` file and renames it
+/// into place only when `write` succeeds. A failed or cancelled download then never
+/// leaves a truncated file under the final name, and never replaces a complete copy
+/// already there. Each call gets its own temporary file, so two jobs downloading the
+/// same video and format at once never remove or rename each other's partial file.
 fn write_via_part(dest: &std::path::Path, write: impl FnOnce(&mut std::fs::File) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    static NEXT_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut part_name = dest.file_name().ok_or_else(|| anyhow::anyhow!("no file name in {}", dest.display()))?.to_os_string();
-    part_name.push(".part");
+    part_name.push(format!(".{}-{n}.part", std::process::id()));
     let part = dest.with_file_name(part_name);
     let res = (|| -> anyhow::Result<()> {
         // closed before the rename: Windows can't rename a file that is still open
@@ -479,6 +483,27 @@ mod part_file_tests {
         let dest = dir.join("Video [abc].m4a");
         assert!(write_via_part(&dest, |_| Err(anyhow::anyhow!("HTTP 403"))).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_failing_concurrent_job_for_the_same_file_does_not_break_the_other() {
+        let dir = temp_dir("concurrent");
+        let dest = dir.join("Video [abc].mp4");
+        // while the first job is still writing, a second job for the same destination fails
+        write_via_part(&dest, |f| {
+            std::io::Write::write_all(f, b"first job")?;
+            assert!(write_via_part(&dest, |g| {
+                std::io::Write::write_all(g, b"second")?;
+                Err(anyhow::anyhow!("cancelled"))
+            })
+            .is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first job");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().ends_with(".part")).collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
